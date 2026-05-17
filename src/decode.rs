@@ -1,9 +1,10 @@
-use std::io::Write;
-use std::mem;
+use core::cmp;
+use core::mem;
 
 use g2p::{g2p, GaloisField};
 
 use crate::version_db::{RSParameters, VERSION_DATA_BASE};
+use crate::Write;
 use crate::{BitGrid, DeQRError, DeQRResult};
 
 g2p!(GF16, 4, modulus: 0b1_0011);
@@ -85,7 +86,7 @@ impl CorrectedDataStream {
 
     pub fn take_bits(&mut self, nbits: usize) -> usize {
         let mut ret = 0;
-        let max_len = ::std::cmp::min(self.bits_remaining(), nbits);
+        let max_len = cmp::min(self.bits_remaining(), nbits);
         assert!(max_len <= mem::size_of::<usize>() * 8);
         for _ in 0..max_len {
             let b = self.data[self.ptr >> 3];
@@ -114,7 +115,7 @@ impl CorrectedDataStream {
 /// This tries to read the bit patterns from a [Grid](trait.Grid.html), correct
 /// errors and/or missing bits and write the result to the output. If successful
 /// also returns [MetaData](struct.MetaData.html) of the read grid.
-pub fn decode<W>(code: &dyn BitGrid, writer: W) -> DeQRResult<MetaData>
+pub fn decode<W>(code: &dyn BitGrid, mut writer: W) -> DeQRResult<MetaData>
 where
     W: Write,
 {
@@ -131,7 +132,7 @@ where
         },
     };
 
-    decode_payload(&meta, stream, writer)?;
+    decode_payload(&meta, stream, &mut writer)?;
     Ok(meta)
 }
 
@@ -144,28 +145,28 @@ pub fn get_raw(code: &dyn BitGrid, remove_masked: bool) -> DeQRResult<(MetaData,
     Ok((meta, raw))
 }
 
-fn decode_payload<W>(meta: &MetaData, mut ds: CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+fn decode_payload<W>(meta: &MetaData, mut ds: CorrectedDataStream, writer: &mut W) -> DeQRResult<()>
 where
-    W: Write,
+    W: Write + ?Sized,
 {
     while ds.bits_remaining() >= 4 {
         let ty = ds.take_bits(4);
         match ty {
             0 => break,
-            1 => decode_numeric(meta, &mut ds, &mut writer),
-            2 => decode_alpha(meta, &mut ds, &mut writer),
-            4 => decode_byte(meta, &mut ds, &mut writer),
-            8 => decode_kanji(meta, &mut ds, &mut writer),
-            7 => decode_eci(meta, &mut ds, &mut writer),
+            1 => decode_numeric(meta, &mut ds, writer),
+            2 => decode_alpha(meta, &mut ds, writer),
+            4 => decode_byte(meta, &mut ds, writer),
+            8 => decode_kanji(meta, &mut ds, writer),
+            7 => decode_eci(meta, &mut ds, writer),
             _ => Err(DeQRError::UnknownDataType)?,
         }?;
     }
     Ok(())
 }
 
-fn decode_eci<W>(_meta: &MetaData, ds: &mut CorrectedDataStream, mut _writer: W) -> DeQRResult<()>
+fn decode_eci<W>(_meta: &MetaData, ds: &mut CorrectedDataStream, _writer: &mut W) -> DeQRResult<()>
 where
-    W: Write,
+    W: Write + ?Sized,
 {
     let mut _eci = ds.take_bits_checked(8)? as u32;
     if _eci & 0xc0 == 0x80 {
@@ -176,9 +177,9 @@ where
     Ok(())
 }
 
-fn decode_kanji<W>(meta: &MetaData, ds: &mut CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+fn decode_kanji<W>(meta: &MetaData, ds: &mut CorrectedDataStream, writer: &mut W) -> DeQRResult<()>
 where
-    W: Write,
+    W: Write + ?Sized,
 {
     let nbits = match meta.version {
         Version(0..=9) => 8,
@@ -209,9 +210,9 @@ where
     Ok(())
 }
 
-fn decode_byte<W>(meta: &MetaData, ds: &mut CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+fn decode_byte<W>(meta: &MetaData, ds: &mut CorrectedDataStream, writer: &mut W) -> DeQRResult<()>
 where
-    W: Write,
+    W: Write + ?Sized,
 {
     let nbits = match meta.version {
         Version(0..=9) => 8,
@@ -230,9 +231,9 @@ where
     Ok(())
 }
 
-fn decode_alpha<W>(meta: &MetaData, ds: &mut CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+fn decode_alpha<W>(meta: &MetaData, ds: &mut CorrectedDataStream, writer: &mut W) -> DeQRResult<()>
 where
-    W: Write,
+    W: Write + ?Sized,
 {
     let nbits = match meta.version {
         Version(0..=9) => 9,
@@ -273,9 +274,13 @@ fn alpha_tuple(
     Ok(())
 }
 
-fn decode_numeric<W>(meta: &MetaData, ds: &mut CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+fn decode_numeric<W>(
+    meta: &MetaData,
+    ds: &mut CorrectedDataStream,
+    writer: &mut W,
+) -> DeQRResult<()>
 where
-    W: Write,
+    W: Write + ?Sized,
 {
     let nbits = match meta.version {
         Version(0..=9) => 10,
@@ -739,6 +744,8 @@ fn format_syndromes(u: u16) -> Result<[GF16; 64], [GF16; 64]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     #[test]
     fn test_mask_0() {
