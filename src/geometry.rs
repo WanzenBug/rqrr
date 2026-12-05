@@ -49,8 +49,8 @@ impl Perspective {
         let x = (self.0[0] * u + self.0[1] * v + self.0[2]) / den;
         let y = (self.0[3] * u + self.0[4] * v + self.0[5]) / den;
 
-        let x = x.round();
-        let y = y.round();
+        let x = round(x);
+        let y = round(y);
 
         assert!(x <= i32::MAX as f64);
         assert!(x >= i32::MIN as f64);
@@ -80,6 +80,43 @@ impl Perspective {
             / den;
 
         (u, v)
+    }
+}
+
+/// Rounds half away from zero, exactly like `f64::round`.
+///
+/// WebAssembly has no instruction for this rounding mode (`f64.nearest` rounds half to even), so on
+/// `wasm32` `f64::round` compiles to a call into the math library. `map` runs once per sampled
+/// module, which makes that call show up in profiles there. Other targets keep `f64::round`.
+#[inline]
+fn round(x: f64) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        round_half_away_from_zero(x)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        x.round()
+    }
+}
+
+/// `f64::round` built from `trunc`, `abs` and `copysign`, which are single WebAssembly
+/// instructions.
+///
+/// It returns the same value as `f64::round` for every input:
+/// - For `|x| < 2^52`, the fraction `x - x.trunc()` is exactly representable, so the comparison
+///   with one half is exact, and `t ± 1` is an integer below `2^53`, also exact.
+/// - For `|x| >= 2^52`, `x` is already an integer, the fraction is zero and `x` comes back.
+/// - Signed zeros keep their sign (`-0.3` gives `-0.0`), infinities come back unchanged
+///   (`inf - inf` is NaN and NaN compares false), and NaN stays NaN.
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn round_half_away_from_zero(x: f64) -> f64 {
+    let t = x.trunc();
+    if (x - t).abs() >= 0.5 {
+        t + 1.0f64.copysign(x)
+    } else {
+        t
     }
 }
 
@@ -188,6 +225,93 @@ impl Iterator for BresenhamScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_same_as_round(x: f64) {
+        let expected = x.round();
+        let actual = round_half_away_from_zero(x);
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "{x:e} ({:#x})", x.to_bits());
+        } else {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{x:e} ({:#x}): got {actual:e}, f64::round gives {expected:e}",
+                x.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn test_round_half_away_from_zero_edge_values() {
+        let two_52 = 4_503_599_627_370_496.0f64;
+        let values = [
+            0.0,
+            -0.0,
+            0.3,
+            -0.3,
+            0.5,
+            -0.5,
+            0.7,
+            -0.7,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.5 - f64::EPSILON / 4.0,
+            -(0.5 - f64::EPSILON / 4.0),
+            two_52 - 0.5,
+            -(two_52 - 0.5),
+            two_52 - 1.5,
+            two_52,
+            two_52 + 1.0,
+            2.0 * two_52,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(1 | (1 << 63)),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            i32::MAX as f64 + 0.5,
+            i32::MIN as f64 - 0.5,
+        ];
+        for x in values {
+            assert_same_as_round(x);
+        }
+    }
+
+    #[test]
+    fn test_round_half_away_from_zero_random_values() {
+        // splitmix64 with a fixed seed, so a failure reproduces.
+        let mut state: u64 = 0x5eed_2026_1205_0001;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for _ in 0..200_000 {
+            let bits = next();
+            // Any bit pattern: NaNs, infinities, subnormals and huge values included.
+            assert_same_as_round(f64::from_bits(bits));
+            // Values near a half integer, where the two roundings could disagree.
+            let k = (bits >> 12) as i64 % (1 << 40);
+            let half = k as f64 + 0.5;
+            // The neighbours of a positive value by one unit in the last place (`next_up` and
+            // `next_down` need a newer Rust than the minimum this crate supports).
+            let above = f64::from_bits(half.to_bits() + 1);
+            let below = f64::from_bits(half.to_bits() - 1);
+            for x in [half, above, below, -half, -above, -below] {
+                assert_same_as_round(x);
+            }
+            // Values in the range of image coordinates.
+            assert_same_as_round(((bits >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 20_000.0);
+        }
+    }
 
     #[test]
     fn test_bresenham_straight() {
