@@ -56,14 +56,14 @@ impl SkewedGridLocation {
         /* Rotate each capstone so that corner 0 is top-left with respect
          * to the grid.
          */
-        rotate_capstone(&mut group.0, &h0, &hd);
-        rotate_capstone(&mut group.1, &h0, &hd);
-        rotate_capstone(&mut group.2, &h0, &hd);
+        rotate_capstone(&mut group.0, &h0, &hd)?;
+        rotate_capstone(&mut group.1, &h0, &hd)?;
+        rotate_capstone(&mut group.2, &h0, &hd)?;
 
         /* Check the timing pattern. This doesn't require a perspective
          * transform.
          */
-        let grid_size = measure_timing_pattern(img, &group);
+        let grid_size = measure_timing_pattern(img, &group)?;
 
         /* Make an estimate based for the alignment pattern based on extending
          * lines from capstones A and C.
@@ -107,6 +107,20 @@ impl SkewedGridLocation {
     pub fn into_grid_image<'a, S>(self, img: &'a PreparedImage<S>) -> RefGridImage<'a, S> {
         RefGridImage { grid: self, img }
     }
+
+    /// Image points of the corners of the grid, one module outside the symbol.
+    ///
+    /// The points are listed in the order of [`Grid::bounds`](crate::Grid::bounds). Returns
+    /// `None` if the perspective has no image point for one of them.
+    pub(crate) fn bounds(&self) -> Option<[Point; 4]> {
+        let far = self.grid_size as f64 + 1.0;
+        Some([
+            self.c.map(0.0, 0.0)?,
+            self.c.map(far, 0.0)?,
+            self.c.map(far, far)?,
+            self.c.map(0.0, far)?,
+        ])
+    }
 }
 
 /// Get the version for a given grid size.
@@ -136,8 +150,11 @@ where
     }
 
     fn bit(&self, y: usize, x: usize) -> bool {
-        let p = self.grid.c.map(x as f64 + 0.5, y as f64 + 0.5);
-        PixelColor::White != self.img.get_pixel_at_point(p)
+        match self.grid.c.map(x as f64 + 0.5, y as f64 + 0.5) {
+            Some(p) => PixelColor::White != self.img.get_pixel_at_point(p),
+            // The module has no image point, so there is nothing dark to read.
+            None => false,
+        }
     }
 }
 
@@ -164,7 +181,7 @@ where
     Some(jiggle_perspective(img, initial, grid_size))
 }
 
-fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) {
+fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) -> Option<()> {
     let (best_idx, _) = cap
         .corners
         .iter()
@@ -172,10 +189,13 @@ fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) {
         .min_by_key(|(_, a)| (a.x - h0.x) * (-hd.y) + (a.y - h0.y) * hd.x)
         .expect("corners cannot be empty");
 
-    /* Rotate the capstone */
+    /* Rotate the capstone. Perspective::create only checks the triangle of
+     * the last three corners, so corners that repeat a point or lie on a
+     * line can pass before the rotation and fail after it.
+     */
     cap.corners.rotate_left(best_idx);
-    cap.c = geometry::Perspective::create(&cap.corners, 7.0, 7.0)
-        .expect("rotated perspective can't fail");
+    cap.c = geometry::Perspective::create(&cap.corners, 7.0, 7.0)?;
+    Some(())
 }
 
 //* Try the measure the timing pattern for a given QR code. This does
@@ -187,26 +207,30 @@ fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) {
 // * which is nearest the centre of the code. Using these points, we do
 // * a horizontal and a vertical timing scan.
 // */
-fn measure_timing_pattern<S>(img: &PreparedImage<S>, caps: &CapStoneGroup) -> usize
+fn measure_timing_pattern<S>(img: &PreparedImage<S>, caps: &CapStoneGroup) -> Option<usize>
 where
     S: ImageBuffer,
 {
     const US: [f64; 3] = [6.5f64, 6.5f64, 0.5f64];
     const VS: [f64; 3] = [0.5f64, 6.5f64, 6.5f64];
-    let tpet0 = caps.0.c.map(US[0], VS[0]);
-    let tpet1 = caps.1.c.map(US[1], VS[1]);
-    let tpet2 = caps.2.c.map(US[2], VS[2]);
+    let tpet0 = caps.0.c.map(US[0], VS[0])?;
+    let tpet1 = caps.1.c.map(US[1], VS[1])?;
+    let tpet2 = caps.2.c.map(US[2], VS[2])?;
 
     let hscan = timing_scan(img, &tpet1, &tpet2);
     let vscan = timing_scan(img, &tpet1, &tpet0);
 
     let scan = cmp::max(hscan, vscan);
 
+    /* Neither scan crossed a single edge, so there is no timing pattern */
+    if scan == 0 {
+        return None;
+    }
+
     /* Choose the nearest allowable grid size */
-    assert!(scan >= 1);
     let size = scan + 13;
     let ver = (size as f64 - 15.0).floor() as usize / 4;
-    ver * 4 + 17
+    Some(ver * 4 + 17)
 }
 
 fn timing_scan<S>(img: &PreparedImage<S>, p0: &Point, p1: &Point) -> usize
@@ -241,12 +265,35 @@ where
      * can estimate its size.
      */
     let (u, v) = c0.c.unmap(&align_seed);
-    let a = c0.c.map(u, v + 1.0);
+    let a = c0.c.map(u, v + 1.0)?;
     let (u, v) = c2.c.unmap(&align_seed);
-    let c = c2.c.map(u + 1.0, v);
-    let size_estimate = ((a.x - align_seed.x) * -(c.y - align_seed.y)
-        + (a.y - align_seed.y) * (c.x - align_seed.x))
-        .unsigned_abs() as usize;
+    let c = c2.c.map(u + 1.0, v)?;
+
+    /* Near the vanishing line of a capstone, these corners can be far away
+     * from the seed, so compute the area in i64.
+     */
+    let delta = |p: Point| {
+        (
+            i64::from(p.x) - i64::from(align_seed.x),
+            i64::from(p.y) - i64::from(align_seed.y),
+        )
+    };
+    let (ax, ay) = delta(a);
+    let (cx, cy) = delta(c);
+    let size_estimate = ax
+        .saturating_mul(-cy)
+        .saturating_add(ay.saturating_mul(cx))
+        .unsigned_abs();
+
+    /* No region is larger than the image. If even that is less than half the
+     * estimate, the search below cannot succeed, so do not spiral over an
+     * area larger than the image to find that out.
+     */
+    let image_area = (img.width() as u64).saturating_mul(img.height() as u64);
+    if size_estimate / 2 > image_area {
+        return None;
+    }
+    let size_estimate = usize::try_from(size_estimate).ok()?;
 
     /* Spiral outwards from the estimate point until we find something
      * roughly the right size. Don't look too far from the estimate
@@ -450,7 +497,11 @@ where
     #[allow(clippy::needless_range_loop)]
     for v in 0..3 {
         for u in 0..3 {
-            let p = perspective.map(x as f64 + OFFSETS[u], y as f64 + OFFSETS[v]);
+            let p = match perspective.map(x as f64 + OFFSETS[u], y as f64 + OFFSETS[v]) {
+                Some(p) => p,
+                // No image point for this sample: score it like one outside the image.
+                None => continue,
+            };
             if !(p.y < 0 || p.y as usize >= img.height() || p.x < 0 || p.x as usize >= img.width())
             {
                 if PixelColor::White != img.get_pixel_at_point(p) {
@@ -476,4 +527,342 @@ where
     fitness_cell(img, perspective, x + 3, y + 3) + fitness_ring(img, perspective, x + 3, y + 3, 1)
         - fitness_ring(img, perspective, x + 3, y + 3, 2)
         + fitness_ring(img, perspective, x + 3, y + 3, 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prepare::BasicImageBuffer;
+
+    fn point(x: i32, y: i32) -> Point {
+        Point { x, y }
+    }
+
+    fn capstone(corners: [(i32, i32); 4], (x, y): (i32, i32)) -> CapStone {
+        let corners = corners.map(|(x, y)| point(x, y));
+        CapStone {
+            corners,
+            center: point(x, y),
+            c: geometry::Perspective::create(&corners, 7.0, 7.0)
+                .expect("test capstone corners are a valid quadrilateral"),
+        }
+    }
+
+    fn blank_image(w: usize, h: usize, black: bool) -> PreparedImage<BasicImageBuffer> {
+        PreparedImage::prepare_from_bitmap(w, h, |_, _| black)
+    }
+
+    /// The capstone group, after rotation, that the image of issue #54 produces in
+    /// `detect_grids`, with its alignment estimate.
+    ///
+    /// The estimate (261, 250) lies almost on the line through corner 0 of capstones 0 and 1.
+    /// The grid transform is fitted to the square from (0, 0) to (14, 14), and its denominator
+    /// is zero on a line from (15.3, 0) through (19.3, 2.7): beyond that square, but inside
+    /// the top-right capstone, which the fitness pass samples.
+    fn degenerate_group() -> (CapStoneGroup, Point) {
+        let group = CapStoneGroup(
+            capstone([(252, 232), (263, 252), (209, 260), (208, 253)], (220, 253)),
+            capstone([(241, 206), (258, 218), (246, 234), (230, 223)], (244, 221)),
+            capstone([(275, 231), (292, 242), (281, 258), (264, 247)], (278, 245)),
+        );
+        (group, point(261, 250))
+    }
+
+    fn degenerate_grid_perspective() -> geometry::Perspective {
+        let (group, align) = degenerate_group();
+        geometry::Perspective::create(
+            &[
+                group.1.corners[0],
+                group.2.corners[0],
+                align,
+                group.0.corners[0],
+            ],
+            14.0,
+            14.0,
+        )
+        .expect("the quadrilateral itself is convex")
+    }
+
+    #[test]
+    fn test_degenerate_grid_perspective_maps_corners_but_not_the_vanishing_line() {
+        let perspective = degenerate_grid_perspective();
+
+        assert_eq!(perspective.map(0.0, 0.0), Some(point(241, 206)));
+        assert_eq!(perspective.map(14.0, 0.0), Some(point(275, 231)));
+        assert_eq!(perspective.map(14.0, 14.0), Some(point(261, 250)));
+        assert_eq!(perspective.map(0.0, 14.0), Some(point(252, 232)));
+        // The sample of cell (19, 2) that the fitness pass reached.
+        assert_eq!(perspective.map(19.0 + 0.3, 2.0 + 0.7), None);
+    }
+
+    #[test]
+    fn test_fitness_cell_skips_sample_without_image_point() {
+        // The sample at (19.3, 2.7) divides by 1.1e-16. Of the other eight samples of this
+        // cell, only the one at (19.7, 2.3) lands in the image, at (113, 5), and reads white.
+        let img = blank_image(500, 500, false);
+        let perspective = degenerate_grid_perspective();
+
+        assert_eq!(fitness_cell(&img, &perspective, 19, 2), -1);
+    }
+
+    #[test]
+    fn test_setup_perspective_keeps_degenerate_group_for_later_checks() {
+        let img = blank_image(500, 500, false);
+        let (group, align) = degenerate_group();
+
+        assert!(setup_perspective(&img, &group, align, 21).is_some());
+    }
+
+    #[test]
+    fn test_from_group_rejects_capstone_with_repeated_corner() {
+        // The first capstone has two equal corners. Its own transform is valid, but the
+        // rotation below starts it at corner 2, and the rotated corners give no transform.
+        let group = CapStoneGroup(
+            capstone([(20, 20), (20, 20), (27, 27), (20, 27)], (22, 24)),
+            capstone([(49, 21), (56, 21), (56, 28), (49, 28)], (52, 24)),
+            capstone([(19, 51), (26, 51), (26, 58), (19, 58)], (22, 54)),
+        );
+        let mut img = blank_image(64, 64, false);
+
+        assert!(SkewedGridLocation::from_group(&mut img, group).is_none());
+    }
+
+    #[test]
+    fn test_from_group_rejects_group_without_timing_transitions() {
+        // One finder pattern, used for all three capstones of the group: both timing scans run
+        // along its outer ring and see no transition.
+        let mut img = PreparedImage::prepare_from_bitmap(40, 40, |x, y| {
+            let (x, y) = (x as i32 - 10, y as i32 - 10);
+            let ring = (0..7).contains(&x.max(y)) && x.min(y) >= 0 && (x % 6 == 0 || y % 6 == 0);
+            let stone = (2..5).contains(&x) && (2..5).contains(&y);
+            ring || stone
+        });
+        let stone = || capstone([(10, 10), (16, 10), (16, 16), (10, 16)], (13, 13));
+        let group = CapStoneGroup(stone(), stone(), stone());
+
+        assert!(SkewedGridLocation::from_group(&mut img, group).is_none());
+    }
+
+    #[test]
+    fn test_find_alignment_pattern_rejects_estimate_without_image_point() {
+        // The estimate lies on the vanishing line of the capstone transform, so unmapping it
+        // gives NaN and an infinite coordinate.
+        let vanishing = CapStone {
+            corners: [Point::default(); 4],
+            center: Point::default(),
+            c: geometry::Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.125]),
+        };
+        let mut img = blank_image(64, 64, true);
+
+        assert_eq!(
+            find_alignment_pattern(&mut img, point(0, -8), &vanishing, &vanishing),
+            None
+        );
+    }
+
+    #[test]
+    fn test_find_alignment_pattern_rejects_estimate_larger_than_image() {
+        // A transform that scales one module to 10^9 pixels: the two estimated corners are
+        // 10^9 pixels away from the seed, and their cross product does not fit in an i32.
+        let huge = CapStone {
+            corners: [Point::default(); 4],
+            center: Point::default(),
+            c: geometry::Perspective([1e9, 0.0, 0.0, 0.0, 1e9, 0.0, 0.0, 0.0]),
+        };
+        let mut img = blank_image(64, 64, true);
+
+        assert_eq!(
+            find_alignment_pattern(&mut img, point(10, 10), &huge, &huge),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rotate_capstone() {
+        let h0 = point(22, 24);
+        let hd = point(0, 30);
+        let mut square = capstone([(49, 21), (56, 21), (56, 28), (49, 28)], (52, 24));
+        let mut repeated = capstone([(20, 20), (20, 20), (27, 27), (20, 27)], (22, 24));
+
+        assert_eq!(rotate_capstone(&mut square, &h0, &hd), Some(()));
+        assert_eq!(
+            square.corners,
+            [point(56, 21), point(56, 28), point(49, 28), point(49, 21)]
+        );
+        assert_eq!(rotate_capstone(&mut repeated, &h0, &hd), None);
+    }
+
+    #[test]
+    fn test_bounds() {
+        let identity = SkewedGridLocation {
+            grid_size: 21,
+            c: geometry::Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+        };
+        // The denominator is zero, or within rounding of zero, at u = 22.
+        let vanishing = SkewedGridLocation {
+            grid_size: 21,
+            c: geometry::Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0 / 22.0, 0.0]),
+        };
+
+        assert_eq!(
+            identity.bounds(),
+            Some([point(0, 0), point(22, 0), point(22, 22), point(0, 22)])
+        );
+        assert_eq!(vanishing.bounds(), None);
+    }
+
+    #[test]
+    fn test_grid_bit_without_image_point_reads_light() {
+        // The denominator is zero at the centre of module (0, 0) and -2 at module (1, 1).
+        let img = blank_image(8, 8, true);
+        let location = SkewedGridLocation {
+            grid_size: 21,
+            c: geometry::Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, -1.0]),
+        };
+        let grid = location.into_grid_image(&img);
+
+        assert!(!grid.bit(0, 0));
+        assert!(grid.bit(1, 1));
+    }
+
+    /// Xorshift64, so that the loop below needs no dependency and sees the same input on every
+    /// run.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.index(items.len())]
+        }
+
+        fn index(&mut self, len: usize) -> usize {
+            (self.next() % len as u64) as usize
+        }
+
+        fn quad(&mut self, coords: &[i32]) -> [Point; 4] {
+            [(); 4].map(|_| point(self.pick(coords), self.pick(coords)))
+        }
+    }
+
+    /// Whether the corners never turn the wrong way. Repeated corners and corners on a line
+    /// pass; this is what the corner finder of create_capstone can produce, as its corners are
+    /// the extreme points of a region in four directions a quarter turn apart.
+    fn never_turns_back(quad: &[Point; 4]) -> bool {
+        (0..4).all(|i| {
+            let (a, b, c) = (quad[i], quad[(i + 1) % 4], quad[(i + 2) % 4]);
+            (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y) >= 0
+        })
+    }
+
+    #[test]
+    fn test_degenerate_quadrilaterals_do_not_panic() {
+        // So few distinct coordinates make repeated and collinear corners common; the far ones
+        // give huge coefficients and vanishing lines that cross the grid.
+        const COORDS: [i32; 10] = [0, 1, 2, 3, 4, 8, 31, 63, -100_000, 2_000_000_000];
+        // 8 is not a width the detector uses, but with it the coefficients of quadrilaterals
+        // like the first two below are exact, and their denominator reaches exactly zero, with
+        // a zero numerator: 0 / 0.
+        const WIDTHS: [f64; 3] = [7.0, 8.0, 14.0];
+
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        let mut quads = vec![
+            [point(0, 0), point(0, 0), point(8, 8), point(0, 8)],
+            [point(0, 0), point(4, 4), point(8, 8), point(0, 8)],
+            [point(0, 0), point(8, 0), point(8, 8), point(8, 8)],
+        ];
+        for _ in 0..600 {
+            quads.push(rng.quad(&COORDS));
+        }
+
+        // The transform alone, for any corners.
+        let mut zero_denominators = 0;
+        let mut unmappable = 0;
+        for quad in &quads {
+            for w in WIDTHS {
+                let Some(perspective) = geometry::Perspective::create(quad, w, w) else {
+                    continue;
+                };
+                assert_eq!(perspective.map(0.0, 0.0), Some(quad[0]), "{quad:?}");
+
+                for i in -2..=2 * (w as i32 + 8) {
+                    for j in -2..=2 * (w as i32 + 8) {
+                        let (u, v) = (f64::from(i) / 2.0, f64::from(j) / 2.0);
+                        let den = perspective.0[6] * u + perspective.0[7] * v + 1.0;
+                        let mapped = perspective.map(u, v);
+                        if den == 0.0 {
+                            zero_denominators += 1;
+                            assert_eq!(mapped, None, "{quad:?} at ({u}, {v})");
+                        }
+                        if mapped.is_none() {
+                            unmappable += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(zero_denominators > 0);
+        assert!(unmappable > 0);
+
+        // The detector, with capstones built like create_capstone builds them, in a 64x64
+        // image of noise.
+        const IMAGE_COORDS: [i32; 8] = [0, 1, 2, 5, 9, 20, 40, 63];
+        let mut pool = Vec::new();
+        for _ in 0..3000 {
+            let corners = rng.quad(&IMAGE_COORDS);
+            if !never_turns_back(&corners) {
+                continue;
+            }
+            if let Some(c) = geometry::Perspective::create(&corners, 7.0, 7.0) {
+                if let Some(center) = c.map(3.5, 3.5) {
+                    pool.push(CapStone { corners, center, c });
+                }
+            }
+        }
+
+        assert!(!pool.is_empty());
+        let mut rejected_rotations = 0;
+        for cap in &pool {
+            let h0 = point(rng.pick(&IMAGE_COORDS), rng.pick(&IMAGE_COORDS));
+            let hd = point(rng.pick(&IMAGE_COORDS), -rng.pick(&IMAGE_COORDS));
+            if rotate_capstone(&mut cap.clone(), &h0, &hd).is_none() {
+                rejected_rotations += 1;
+            }
+        }
+        assert!(rejected_rotations > 0);
+
+        let img = PreparedImage::prepare_from_bitmap(64, 64, |_, _| rng.next() % 3 == 0);
+        let (mut located, mut rejected) = (0, 0);
+        for _ in 0..150 {
+            let group = CapStoneGroup(
+                pool[rng.index(pool.len())].clone(),
+                pool[rng.index(pool.len())].clone(),
+                pool[rng.index(pool.len())].clone(),
+            );
+            let mut img = img.clone();
+            let Some(location) = SkewedGridLocation::from_group(&mut img, group) else {
+                rejected += 1;
+                continue;
+            };
+            located += 1;
+            let size = location.grid_size;
+            assert_eq!((size - 17) % 4, 0);
+            assert!(version_from_grid_size(size) < VERSION_DATA_BASE.len());
+
+            let _ = location.bounds();
+            let grid = location.into_grid_image(&img);
+            for y in 0..size {
+                for x in 0..size {
+                    let _ = grid.bit(y, x);
+                }
+            }
+        }
+        assert!(located > 0, "{located} located, {rejected} rejected");
+        assert!(rejected > 0, "{located} located, {rejected} rejected");
+    }
 }

@@ -44,7 +44,12 @@ impl Perspective {
         Some(Perspective(c))
     }
 
-    pub fn map(&self, u: f64, v: f64) -> Point {
+    /// Map the grid coordinates `(u, v)` to a point in the image.
+    ///
+    /// Returns `None` if the result is not finite or does not fit in a `Point`. That happens on
+    /// or next to the vanishing line of the transform, where the denominator is zero or close
+    /// to it. A transform fitted to badly placed corners can have that line cross the grid.
+    pub fn map(&self, u: f64, v: f64) -> Option<Point> {
         let den = self.0[6] * u + self.0[7] * v + 1.0f64;
         let x = (self.0[0] * u + self.0[1] * v + self.0[2]) / den;
         let y = (self.0[3] * u + self.0[4] * v + self.0[5]) / den;
@@ -52,14 +57,15 @@ impl Perspective {
         let x = x.round();
         let y = y.round();
 
-        assert!(x <= i32::MAX as f64);
-        assert!(x >= i32::MIN as f64);
-        assert!(y <= i32::MAX as f64);
-        assert!(y >= i32::MIN as f64);
-        Point {
+        // NaN is outside the range too.
+        let range = i32::MIN as f64..=i32::MAX as f64;
+        if !range.contains(&x) || !range.contains(&y) {
+            return None;
+        }
+        Some(Point {
             x: x as i32,
             y: y as i32,
-        }
+        })
     }
 
     pub fn unmap(&self, p: &Point) -> (f64, f64) {
@@ -317,5 +323,35 @@ mod tests {
             line_intersect(&p1, &p0, &q1, &q0),
             Some(Point { x: 0, y: 2 })
         );
+    }
+
+    #[test]
+    fn test_map_rejects_coordinates_outside_i32() {
+        let identity = Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let max = i32::MAX as f64;
+        let min = i32::MIN as f64;
+        let extremes = Some(Point {
+            x: i32::MAX,
+            y: i32::MIN,
+        });
+
+        assert_eq!(identity.map(max, min), extremes);
+        assert_eq!(identity.map(max + 0.4, min - 0.4), extremes);
+        assert_eq!(identity.map(max + 0.5, 0.0), None);
+        assert_eq!(identity.map(0.0, min - 0.5), None);
+        assert_eq!(identity.map(f64::INFINITY, 0.0), None);
+        assert_eq!(identity.map(0.0, f64::NEG_INFINITY), None);
+        assert_eq!(identity.map(f64::NAN, 0.0), None);
+    }
+
+    #[test]
+    fn test_map_on_vanishing_line() {
+        // The denominator is 1 - u / 8: one half at u = 4, zero at u = 8.
+        let perspective = Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.125, 0.0]);
+        let zero_numerator = Perspective([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.125, 0.0]);
+
+        assert_eq!(perspective.map(4.0, 1.0), Some(Point { x: 8, y: 2 }));
+        assert_eq!(perspective.map(8.0, 1.0), None);
+        assert_eq!(zero_numerator.map(8.0, 0.0), None);
     }
 }

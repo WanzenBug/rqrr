@@ -261,7 +261,7 @@ where
 
     /* Set up the perspective transform and find the center */
     let c = Perspective::create(&corners, 7.0, 7.0)?;
-    let center = c.map(3.5, 3.5);
+    let center = c.map(3.5, 3.5)?;
 
     Some(CapStone { c, corners, center })
 }
