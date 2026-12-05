@@ -44,15 +44,20 @@ impl Perspective {
         Some(Perspective(c))
     }
 
-    pub fn map(&self, u: f64, v: f64) -> Point {
+    /// Map the grid coordinates `(u, v)` to a point in the image.
+    ///
+    /// Returns `None` if the result is not finite or does not fit in a `Point`. That happens on
+    /// or next to the vanishing line of the transform, where the denominator is zero or close
+    /// to it. A transform fitted to badly placed corners can have that line cross the grid.
+    pub fn map(&self, u: f64, v: f64) -> Option<Point> {
         let den = self.0[6] * u + self.0[7] * v + 1.0f64;
         let x = (self.0[0] * u + self.0[1] * v + self.0[2]) / den;
         let y = (self.0[3] * u + self.0[4] * v + self.0[5]) / den;
 
-        Point {
-            x: round_to_i32(x),
-            y: round_to_i32(y),
-        }
+        Some(Point {
+            x: round_to_i32(x)?,
+            y: round_to_i32(y)?,
+        })
     }
 
     pub fn unmap(&self, p: &Point) -> (f64, f64) {
@@ -81,13 +86,16 @@ impl Perspective {
 /// `f64::round` is a library call on many targets, and `map` runs for every module of a
 /// grid. A cast to an integer and back is a few instructions, and only needs `core`.
 ///
-/// Panics if the rounded value doesn't fit in an `i32`, or if `x` is NaN.
+/// Returns `None` if the rounded value doesn't fit in an `i32`, or if `x` is NaN.
 #[inline]
-fn round_to_i32(x: f64) -> i32 {
-    assert!(x > i32::MIN as f64 - 0.5 && x < i32::MAX as f64 + 0.5);
-    let t = x as i32;
-    let frac = x - t as f64;
-    t + (frac >= 0.5) as i32 - (frac <= -0.5) as i32
+fn round_to_i32(x: f64) -> Option<i32> {
+    if x > i32::MIN as f64 - 0.5 && x < i32::MAX as f64 + 0.5 {
+        let t = x as i32;
+        let frac = x - t as f64;
+        Some(t + (frac >= 0.5) as i32 - (frac <= -0.5) as i32)
+    } else {
+        None
+    }
 }
 
 pub fn line_intersect(p0: &Point, p1: &Point, q0: &Point, q1: &Point) -> Option<Point> {
@@ -201,7 +209,7 @@ mod tests {
     fn assert_same_as_round(x: f64) {
         assert_eq!(
             round_to_i32(x),
-            x.round() as i32,
+            Some(x.round() as i32),
             "{x:e} ({:#x})",
             x.to_bits()
         );
@@ -225,8 +233,10 @@ mod tests {
             }
         }
         // The last values that still round to the largest and smallest integer
-        assert_eq!(round_to_i32(neighbors(i32::MAX as f64 + 0.5)[0]), i32::MAX);
-        assert_eq!(round_to_i32(neighbors(i32::MIN as f64 - 0.5)[0]), i32::MIN);
+        let [last, _] = neighbors(i32::MAX as f64 + 0.5);
+        assert_eq!(round_to_i32(last), Some(i32::MAX));
+        let [last, _] = neighbors(i32::MIN as f64 - 0.5);
+        assert_eq!(round_to_i32(last), Some(i32::MIN));
     }
 
     #[test]
@@ -266,7 +276,7 @@ mod tests {
             f64::NAN,
         ];
         for x in values {
-            assert!(std::panic::catch_unwind(|| round_to_i32(x)).is_err(), "{x}");
+            assert_eq!(round_to_i32(x), None, "{x}");
         }
     }
 
@@ -398,5 +408,35 @@ mod tests {
             line_intersect(&p1, &p0, &q1, &q0),
             Some(Point { x: 0, y: 2 })
         );
+    }
+
+    #[test]
+    fn test_map_rejects_coordinates_outside_i32() {
+        let identity = Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let max = i32::MAX as f64;
+        let min = i32::MIN as f64;
+        let extremes = Some(Point {
+            x: i32::MAX,
+            y: i32::MIN,
+        });
+
+        assert_eq!(identity.map(max, min), extremes);
+        assert_eq!(identity.map(max + 0.4, min - 0.4), extremes);
+        assert_eq!(identity.map(max + 0.5, 0.0), None);
+        assert_eq!(identity.map(0.0, min - 0.5), None);
+        assert_eq!(identity.map(f64::INFINITY, 0.0), None);
+        assert_eq!(identity.map(0.0, f64::NEG_INFINITY), None);
+        assert_eq!(identity.map(f64::NAN, 0.0), None);
+    }
+
+    #[test]
+    fn test_map_on_vanishing_line() {
+        // The denominator is 1 - u / 8: one half at u = 4, zero at u = 8.
+        let perspective = Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.125, 0.0]);
+        let zero_numerator = Perspective([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.125, 0.0]);
+
+        assert_eq!(perspective.map(4.0, 1.0), Some(Point { x: 8, y: 2 }));
+        assert_eq!(perspective.map(8.0, 1.0), None);
+        assert_eq!(zero_numerator.map(8.0, 0.0), None);
     }
 }
