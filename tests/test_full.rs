@@ -84,6 +84,33 @@ fn test_full_multi_rotated() {
 }
 
 #[test]
+fn test_gs1() {
+    // GS1 QR Codes (FNC1 in first position) made with bwip-js. They hold
+    // (01)09506000134352(10)ABC123(21)SER42 and the same with AB%12 as the
+    // value of (10). A GS separator ends the variable length field (10); the
+    // encoder writes it as `%` in alphanumeric mode, and a literal `%` as `%%`.
+    for (path, expected) in [
+        (
+            "tests/data/gs1.png",
+            "010950600013435210ABC123\u{1d}21SER42",
+        ),
+        (
+            "tests/data/gs1_percent.png",
+            "010950600013435210AB%12\u{1d}21SER42",
+        ),
+    ] {
+        let png = image::open(path).unwrap().to_luma8();
+
+        let mut search_img = rqrr::PreparedImage::prepare(png);
+        let grids = search_img.detect_grids();
+        assert_eq!(grids.len(), 1, "{path}");
+
+        let (_meta, content) = grids[0].decode().unwrap();
+        assert_eq!(content, expected, "{path}");
+    }
+}
+
+#[test]
 fn test_mirrored() {
     let img = image::open("tests/data/mirrored.gif").unwrap().to_luma8();
 
