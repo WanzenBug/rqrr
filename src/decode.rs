@@ -11,6 +11,10 @@ g2p!(GF256, 8, modulus: 0b1_0001_1101);
 
 pub const MAX_PAYLOAD_SIZE: usize = 8896;
 
+/// The GS (group separator) character, which ends a variable length field in
+/// data that uses FNC1.
+const GS: u8 = 0x1d;
+
 /// Version of a QR Code which determines its size
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct Version(pub usize);
@@ -148,19 +152,62 @@ fn decode_payload<W>(meta: &MetaData, mut ds: CorrectedDataStream, mut writer: W
 where
     W: Write,
 {
+    // Set by either FNC1 mode indicator. It changes how alphanumeric segments
+    // are read for the rest of the symbol.
+    let mut fnc1 = false;
+    // FNC1 in second position must come before the first data segment, since
+    // its application indicator is transmitted ahead of the data.
+    let mut data_started = false;
     while ds.bits_remaining() >= 4 {
         let ty = ds.take_bits(4);
         match ty {
             0 => break,
             1 => decode_numeric(meta, &mut ds, &mut writer),
-            2 => decode_alpha(meta, &mut ds, &mut writer),
+            2 => decode_alpha(meta, &mut ds, &mut writer, fnc1),
             4 => decode_byte(meta, &mut ds, &mut writer),
             8 => decode_kanji(meta, &mut ds, &mut writer),
             7 => decode_eci(meta, &mut ds, &mut writer),
+            5 => {
+                // FNC1 in first position marks GS1 data. Nothing follows the
+                // mode indicator.
+                fnc1 = true;
+                Ok(())
+            }
+            9 if !data_started => {
+                // FNC1 in second position marks data in an industry or
+                // application format, named by an application indicator.
+                fnc1 = true;
+                decode_fnc1_second(&mut ds, &mut writer)
+            }
             _ => Err(DeQRError::UnknownDataType)?,
         }?;
+        // ECI and FNC1 in first position come before the data. Every other
+        // segment, the application indicator included, is part of it.
+        data_started |= !matches!(ty, 5 | 7);
     }
     Ok(())
+}
+
+/// Read the application indicator that follows the FNC1 in second position
+/// mode indicator, and write it ahead of the data, as ISO/IEC 18004 asks of
+/// decoders: a number from 0 to 99 as two digits, a letter as itself. Letters
+/// are encoded as their ASCII value plus 100.
+fn decode_fnc1_second<W>(ds: &mut CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+where
+    W: Write,
+{
+    let indicator = ds.take_bits_checked(8)?;
+    let (buf, len) = match indicator {
+        0..=99 => (
+            [b'0' + (indicator / 10) as u8, b'0' + (indicator % 10) as u8],
+            2,
+        ),
+        165..=190 | 197..=222 => ([(indicator - 100) as u8, 0], 1),
+        _ => Err(DeQRError::UnknownDataType)?,
+    };
+    writer
+        .write_all(&buf[..len])
+        .map_err(|_| DeQRError::IoError)
 }
 
 fn decode_eci<W>(_meta: &MetaData, ds: &mut CorrectedDataStream, mut _writer: W) -> DeQRResult<()>
@@ -230,7 +277,12 @@ where
     Ok(())
 }
 
-fn decode_alpha<W>(meta: &MetaData, ds: &mut CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+fn decode_alpha<W>(
+    meta: &MetaData,
+    ds: &mut CorrectedDataStream,
+    mut writer: W,
+    fnc1: bool,
+) -> DeQRResult<()>
 where
     W: Write,
 {
@@ -241,20 +293,51 @@ where
     };
     let mut count = ds.take_bits_checked(nbits)?;
     let mut buf = [0; 2];
+    let mut percent = false;
 
     while count >= 2 {
         alpha_tuple(&mut buf, ds, 11, 2)?;
-        writer.write_all(&buf[..]).map_err(|_| DeQRError::IoError)?;
+        write_alpha(&mut writer, &buf[..], fnc1, &mut percent)?;
         count -= 2;
     }
 
     if count == 1 {
         alpha_tuple(&mut buf, ds, 6, 1)?;
-        writer
-            .write_all(&buf[..1])
-            .map_err(|_| DeQRError::IoError)?;
+        write_alpha(&mut writer, &buf[..1], fnc1, &mut percent)?;
     }
 
+    // A `%` that ends the segment stands alone.
+    if percent {
+        writer.write_all(&[GS]).map_err(|_| DeQRError::IoError)?;
+    }
+
+    Ok(())
+}
+
+/// Write decoded alphanumeric characters.
+///
+/// While FNC1 is in effect, a single `%` stands for the GS separator and `%%`
+/// for one literal `%`. `percent` holds a `%` that waits for the next
+/// character, which may only come with the next call.
+fn write_alpha<W>(writer: &mut W, chars: &[u8], fnc1: bool, percent: &mut bool) -> DeQRResult<()>
+where
+    W: Write,
+{
+    if !fnc1 {
+        return writer.write_all(chars).map_err(|_| DeQRError::IoError);
+    }
+
+    for &c in chars {
+        let pending = mem::take(percent);
+        if c == b'%' && !pending {
+            *percent = true;
+            continue;
+        }
+        if pending && c != b'%' {
+            writer.write_all(&[GS]).map_err(|_| DeQRError::IoError)?;
+        }
+        writer.write_all(&[c]).map_err(|_| DeQRError::IoError)?;
+    }
     Ok(())
 }
 
@@ -1106,5 +1189,224 @@ mod tests {
         let mut out = Vec::new();
         decode_payload(&meta, stream_of(&bits), &mut out).expect("a complete count indicator");
         assert!(out.is_empty());
+    }
+
+    /// A numeric segment, mode indicator included, for versions 1 to 9.
+    fn numeric_segment(digits: &[u8]) -> Vec<u8> {
+        let mut bits = bits_of(1, 4);
+        bits.extend(bits_of(digits.len(), 10));
+        for group in digits.chunks(3) {
+            let value = group
+                .iter()
+                .fold(0, |value, &d| value * 10 + usize::from(d - b'0'));
+            bits.extend(bits_of(value, [0, 4, 7, 10][group.len()]));
+        }
+        bits
+    }
+
+    /// An alphanumeric segment, mode indicator included, for versions 1 to 9.
+    fn alpha_segment(text: &[u8]) -> Vec<u8> {
+        const CHARS: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+        let index = |c: u8| CHARS.iter().position(|&a| a == c).unwrap();
+        let mut bits = bits_of(2, 4);
+        bits.extend(bits_of(text.len(), 9));
+        for pair in text.chunks(2) {
+            match *pair {
+                [a, b] => bits.extend(bits_of(index(a) * 45 + index(b), 11)),
+                [a] => bits.extend(bits_of(index(a), 6)),
+                _ => unreachable!(),
+            }
+        }
+        bits
+    }
+
+    /// A byte segment, mode indicator included, for versions 1 to 9.
+    fn byte_segment(data: &[u8]) -> Vec<u8> {
+        let mut bits = bits_of(4, 4);
+        bits.extend(bits_of(data.len(), 8));
+        for &byte in data {
+            bits.extend(bits_of(byte.into(), 8));
+        }
+        bits
+    }
+
+    /// Decode the concatenation of `pieces` as the data of a version 1 symbol.
+    fn decode_pieces(pieces: &[Vec<u8>]) -> (DeQRResult<()>, Vec<u8>) {
+        let meta = MetaData {
+            version: Version(1),
+            ecc_level: 0,
+            mask: 0,
+        };
+        let mut out = Vec::new();
+        let result = decode_payload(&meta, stream_of(&pieces.concat()), &mut out);
+        (result, out)
+    }
+
+    #[test]
+    fn test_fnc1_first_position() {
+        // The example of FNC1 in first position in ISO/IEC 18004: GS1 data in
+        // a numeric and an alphanumeric segment, where `%` ends a field.
+        let (result, out) = decode_pieces(&[
+            bits_of(5, 4),
+            numeric_segment(b"01049123451234591597033130128"),
+            alpha_segment(b"%10ABC123"),
+        ]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, b"01049123451234591597033130128\x1d10ABC123");
+    }
+
+    #[test]
+    fn test_fnc1_first_position_byte_segment() {
+        // Byte mode carries the separator as a GS byte, and `%` as itself.
+        let (result, out) = decode_pieces(&[bits_of(5, 4), byte_segment(b"10ab%\x1d21x%%")]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, b"10ab%\x1d21x%%");
+    }
+
+    #[test]
+    fn test_fnc1_percent_in_alphanumeric_segment() {
+        // Characters are read in pairs of 11 bits, and an odd final character
+        // in 6, so a `%` can sit on either side of a pair boundary, or end the
+        // segment.
+        let cases: [(&[u8], &[u8]); 10] = [
+            (b"%", b"\x1d"),
+            (b"%%", b"%"),
+            (b"A%", b"A\x1d"),
+            (b"AB%", b"AB\x1d"),
+            (b"%AB", b"\x1dAB"),
+            (b"A%%B", b"A%B"),
+            (b"A%%%B", b"A%\x1dB"),
+            (b"%%%", b"%\x1d"),
+            (b"%%%%", b"%%"),
+            (b"1%2%%3", b"1\x1d2%3"),
+        ];
+        for (text, expected) in cases {
+            let label = String::from_utf8_lossy(text);
+            let (result, out) = decode_pieces(&[bits_of(5, 4), alpha_segment(text)]);
+            assert_eq!(result, Ok(()), "{label}");
+            assert_eq!(out, expected, "{label}");
+
+            // Without FNC1, `%` is an ordinary character.
+            let (result, out) = decode_pieces(&[alpha_segment(text)]);
+            assert_eq!(result, Ok(()), "{label}");
+            assert_eq!(out, text, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_fnc1_percent_does_not_pair_across_segments() {
+        // Each alphanumeric segment is read on its own: a `%` that ends one
+        // segment is a separator, even when the next segment starts with `%`.
+        let (result, out) = decode_pieces(&[
+            bits_of(5, 4),
+            alpha_segment(b"A%"),
+            alpha_segment(b"%B"),
+            numeric_segment(b"12"),
+        ]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, b"A\x1d\x1dB12");
+    }
+
+    #[test]
+    fn test_fnc1_second_position() {
+        // The example of FNC1 in second position in ISO/IEC 18004: the
+        // application indicator, 37, is transmitted ahead of the data.
+        let (result, out) = decode_pieces(&[
+            bits_of(9, 4),
+            bits_of(37, 8),
+            alpha_segment(b"AA1234BBB112"),
+            byte_segment(b"text text text text"),
+        ]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, b"37AA1234BBB112text text text text");
+
+        // A number is written with two digits, and a letter is encoded as its
+        // ASCII value plus 100. The `%` rule applies as in first position.
+        for (indicator, prefix) in [
+            (0, "00"),
+            (7, "07"),
+            (99, "99"),
+            (165, "A"),
+            (190, "Z"),
+            (197, "a"),
+            (222, "z"),
+        ] {
+            let (result, out) =
+                decode_pieces(&[bits_of(9, 4), bits_of(indicator, 8), alpha_segment(b"1%2")]);
+            assert_eq!(result, Ok(()), "indicator {indicator}");
+            assert_eq!(out, format!("{prefix}1\x1d2").as_bytes(), "{indicator}");
+        }
+    }
+
+    #[test]
+    fn test_fnc1_second_position_invalid_indicator() {
+        // Values that are neither a number up to 99 nor a letter plus 100.
+        for indicator in [100, 164, 191, 196, 223, 255] {
+            let (result, out) =
+                decode_pieces(&[bits_of(9, 4), bits_of(indicator, 8), alpha_segment(b"AB")]);
+            assert_eq!(
+                result,
+                Err(DeQRError::UnknownDataType),
+                "indicator {indicator}"
+            );
+            assert!(out.is_empty(), "indicator {indicator} wrote {out:?}");
+        }
+    }
+
+    #[test]
+    fn test_fnc1_second_position_after_data() {
+        // The application indicator comes ahead of the data, so FNC1 in second
+        // position after a data segment, or a second time, is rejected.
+        let fnc1_second = [bits_of(9, 4), bits_of(37, 8)].concat();
+        for first in [byte_segment(b"A"), fnc1_second.clone()] {
+            let (result, _) = decode_pieces(&[first, fnc1_second.clone(), alpha_segment(b"AB")]);
+            assert_eq!(result, Err(DeQRError::UnknownDataType));
+        }
+    }
+
+    #[test]
+    fn test_fnc1_after_eci() {
+        // The standard places FNC1 after any ECI designator. ECI 26 (UTF-8)
+        // takes one byte.
+        let eci = [bits_of(7, 4), bits_of(26, 8)].concat();
+
+        let (result, out) =
+            decode_pieces(&[eci.clone(), bits_of(5, 4), alpha_segment(b"10AB%21C")]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, b"10AB\x1d21C");
+
+        let (result, out) =
+            decode_pieces(&[eci, bits_of(9, 4), bits_of(37, 8), alpha_segment(b"A%B")]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, b"37A\x1dB");
+    }
+
+    #[test]
+    fn test_fnc1_truncated() {
+        // The application indicator cut short, down to nothing at all.
+        for nbits in 0..8 {
+            let (result, out) = decode_pieces(&[bits_of(9, 4), bits_of(37 >> (8 - nbits), nbits)]);
+            assert_eq!(result, Err(DeQRError::DataUnderflow), "{nbits} bits");
+            assert!(out.is_empty(), "{nbits} bits wrote {out:?}");
+        }
+
+        // A segment after FNC1 cut short in its count indicator, then in its
+        // final character.
+        let (result, _) = decode_pieces(&[bits_of(5, 4), bits_of(1, 4), bits_of(29, 9)]);
+        assert_eq!(result, Err(DeQRError::DataUnderflow));
+        let alpha = alpha_segment(b"A%B");
+        let (result, _) = decode_pieces(&[bits_of(5, 4), alpha[..alpha.len() - 1].to_vec()]);
+        assert_eq!(result, Err(DeQRError::DataUnderflow));
+    }
+
+    #[test]
+    fn test_fnc1_first_position_without_data() {
+        // FNC1 in first position carries nothing itself, so a stream that ends
+        // after it, with or without a terminator, holds no data.
+        for tail in [vec![], bits_of(0, 3), bits_of(0, 4)] {
+            let (result, out) = decode_pieces(&[bits_of(5, 4), tail]);
+            assert_eq!(result, Ok(()));
+            assert!(out.is_empty(), "{out:?}");
+        }
     }
 }
