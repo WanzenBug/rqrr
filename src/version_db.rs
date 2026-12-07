@@ -551,7 +551,7 @@ pub const VERSION_DATA_BASE: [VersionInfo; 41] = [
     },
     VersionInfo {
         data_bytes: 1156,
-        apat: [6, 28, 50, 72, 92, 0, 0],
+        apat: [6, 28, 50, 72, 94, 0, 0],
         ecc: [
             RSParameters {
                 bs: 68,
@@ -1070,3 +1070,32 @@ pub const VERSION_DATA_BASE: [VersionInfo; 41] = [
         ],
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The alignment pattern centres of a version follow from its size: the
+    /// first is at 6, the last 7 modules from the far edge, there are
+    /// `version / 7 + 2` of them, and all but the first gap are equal.
+    #[test]
+    fn test_alignment_pattern_positions() {
+        assert!(VERSION_DATA_BASE[1].apat.iter().all(|&p| p == 0));
+
+        for (version, info) in VERSION_DATA_BASE.iter().enumerate().skip(2) {
+            let size = version * 4 + 17;
+            let count = version / 7 + 2;
+            let (positions, unused) = info.apat.split_at(count);
+
+            assert!(unused.iter().all(|&p| p == 0), "version {version}");
+            assert_eq!(positions[0], 6, "version {version}");
+            assert_eq!(positions[count - 1], size - 7, "version {version}");
+
+            let gaps: Vec<usize> = positions.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(
+                gaps[1..].windows(2).all(|g| g[0] == g[1]),
+                "version {version}: {positions:?}"
+            );
+        }
+    }
+}
