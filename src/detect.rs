@@ -195,12 +195,17 @@ impl LineScanner {
 /// * The positions are unclaimed, i.e. not used for other capstones etc.
 /// * The ratio between the size of `stone` position and the outer `ring`
 ///   position is roughly 37.5%
+/// * The search is still allowed to look at more pixels
 ///
 /// Returns `true` if all of the above are true, `false` otherwise
 fn is_capstone<S>(img: &mut PreparedImage<S>, linepos: &LinePosition, y: usize) -> bool
 where
     S: ImageBuffer,
 {
+    if img.is_exhausted() {
+        return false;
+    }
+
     let ring_reg = img.get_region((linepos.right, y));
     let stone_reg = img.get_region((linepos.stone, y));
 
