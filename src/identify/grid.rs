@@ -1,4 +1,4 @@
-use std::{cmp, mem};
+use std::{cmp, mem, ops::Range};
 
 use crate::{
     geometry,
@@ -33,10 +33,25 @@ impl SkewedGridLocation {
     /// 4 corner.
     ///
     /// If no sufficient match could be produces, return `None` instead.
-    pub fn from_group<S>(img: &mut PreparedImage<S>, mut group: CapStoneGroup) -> Option<Self>
+    ///
+    /// If `claim` is not set, this only tests if there is a grid: The location is a
+    /// first estimate, and the alignment pattern can still be used by other groups.
+    pub fn from_group<S>(
+        img: &mut PreparedImage<S>,
+        mut group: CapStoneGroup,
+        claim: bool,
+    ) -> Option<Self>
     where
         S: ImageBuffer,
     {
+        // Setting up the capstones takes about as long as looking at 128 pixels
+        const WORK_PER_GROUP: u64 = 128;
+
+        if img.is_exhausted() {
+            return None;
+        }
+        img.add_work(WORK_PER_GROUP);
+
         /* Construct the hypotenuse line from A to C. B should be to
          * the left of this line.
          */
@@ -63,7 +78,7 @@ impl SkewedGridLocation {
         /* Check the timing pattern. This doesn't require a perspective
          * transform.
          */
-        let grid_size = measure_timing_pattern(img, &group);
+        let grid_size = measure_timing_pattern(img, &group)?;
 
         /* Make an estimate based for the alignment pattern based on extending
          * lines from capstones A and C.
@@ -86,19 +101,26 @@ impl SkewedGridLocation {
                 best: align,
                 score,
             };
-            let found = img.repaint_and_apply(
-                (align.x as usize, align.y as usize),
-                PixelColor::Alignment,
-                finder,
-            );
+            let pos = (align.x as usize, align.y as usize);
+            let color = img.get_pixel_at(pos.0, pos.1);
+            let found = img.repaint_and_apply(pos, PixelColor::Alignment, finder);
             align = found.best;
+            if !claim {
+                let _ = img.repaint_and_apply(pos, color, |_| ());
+            }
         }
 
         if version_from_grid_size(grid_size) >= VERSION_DATA_BASE.len() {
             return None;
         }
 
-        let c = setup_perspective(img, &group, align, grid_size)?;
+        let mut c = setup_perspective(&group, align, grid_size)?;
+        if claim {
+            // This looks at around 7000 points per row of the grid. Count less than that,
+            // so there is enough for a page of the smallest possible QR codes.
+            img.add_work(3_000 * grid_size as u64);
+            c = jiggle_perspective(img, c, grid_size);
+        }
 
         Some(SkewedGridLocation { grid_size, c })
     }
@@ -141,16 +163,12 @@ where
     }
 }
 
-fn setup_perspective<S>(
-    img: &PreparedImage<S>,
+fn setup_perspective(
     caps: &CapStoneGroup,
     align: Point,
     grid_size: usize,
-) -> Option<geometry::Perspective>
-where
-    S: ImageBuffer,
-{
-    let initial = geometry::Perspective::create(
+) -> Option<geometry::Perspective> {
+    geometry::Perspective::create(
         &[
             caps.1.corners[0],
             caps.2.corners[0],
@@ -159,9 +177,7 @@ where
         ],
         (grid_size - 7) as f64,
         (grid_size - 7) as f64,
-    )?;
-
-    Some(jiggle_perspective(img, initial, grid_size))
+    )
 }
 
 fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) {
@@ -187,7 +203,7 @@ fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) {
 // * which is nearest the centre of the code. Using these points, we do
 // * a horizontal and a vertical timing scan.
 // */
-fn measure_timing_pattern<S>(img: &PreparedImage<S>, caps: &CapStoneGroup) -> usize
+fn measure_timing_pattern<S>(img: &mut PreparedImage<S>, caps: &CapStoneGroup) -> Option<usize>
 where
     S: ImageBuffer,
 {
@@ -197,26 +213,42 @@ where
     let tpet1 = caps.1.c.map(US[1], VS[1]);
     let tpet2 = caps.2.c.map(US[2], VS[2]);
 
-    let hscan = timing_scan(img, &tpet1, &tpet2);
-    let vscan = timing_scan(img, &tpet1, &tpet0);
+    let hscan = timing_scan(img, &tpet1, &tpet2)?;
+    let vscan = timing_scan(img, &tpet1, &tpet0)?;
 
     let scan = cmp::max(hscan, vscan);
 
+    // Without a single change of color there is no timing pattern
+    if scan < 1 {
+        return None;
+    }
+
     /* Choose the nearest allowable grid size */
-    assert!(scan >= 1);
     let size = scan + 13;
     let ver = (size as f64 - 15.0).floor() as usize / 4;
-    ver * 4 + 17
+    Some(ver * 4 + 17)
 }
 
-fn timing_scan<S>(img: &PreparedImage<S>, p0: &Point, p1: &Point) -> usize
+fn timing_scan<S>(img: &mut PreparedImage<S>, p0: &Point, p1: &Point) -> Option<usize>
 where
     S: ImageBuffer,
 {
+    // Many groups share one side, so this may already be known
+    let ends = (p0.x, p0.y, p1.x, p1.y);
+    if let Some(count) = img.timing_scans.get(&ends) {
+        return Some(*count);
+    }
+    let length = cmp::max(p0.x.abs_diff(p1.x), p0.y.abs_diff(p1.y));
+    img.add_work(length as u64);
+    if img.is_exhausted() {
+        return None;
+    }
+
     let mut count = 0;
     let mut previous = None;
     for p in geometry::BresenhamScan::new(p0, p1) {
-        let pixel = img.get_pixel_at_point(p);
+        // Black regions may be painted in different colors by now
+        let pixel = PixelColor::White != img.get_pixel_at_point(p);
         if let Some(previous) = previous {
             if previous != pixel {
                 count += 1;
@@ -224,13 +256,14 @@ where
         }
         previous = Some(pixel);
     }
+    img.timing_scans.insert(ends, count);
 
-    count
+    Some(count)
 }
 
 fn find_alignment_pattern<S>(
     img: &mut PreparedImage<S>,
-    mut align_seed: Point,
+    align_seed: Point,
     c0: &CapStone,
     c2: &CapStone,
 ) -> Option<Point>
@@ -248,37 +281,58 @@ where
         + (a.y - align_seed.y) * (c.x - align_seed.x))
         .unsigned_abs() as usize;
 
+    // The image is too small to contain something of the right size
+    if size_estimate / 2 > img.width() * img.height() {
+        return None;
+    }
+
     /* Spiral outwards from the estimate point until we find something
      * roughly the right size. Don't look too far from the estimate
      * point.
      */
+    let mut x = align_seed.x as i64;
+    let mut y = align_seed.y as i64;
     let mut dir = 0;
     let mut step_size = 1;
 
-    while step_size * step_size < size_estimate * 100 {
-        const DX_MAP: [i32; 4] = [1, 0, -1, 0];
-        const DY_MAP: [i32; 4] = [0, -1, 0, 1];
-        for _pass in 0..step_size {
-            let x = align_seed.x as usize;
-            let y = align_seed.y as usize;
+    while step_size * step_size < size_estimate * 100 && !img.is_exhausted() {
+        const DX_MAP: [i64; 4] = [1, 0, -1, 0];
+        const DY_MAP: [i64; 4] = [0, -1, 0, 1];
+        let (dx, dy) = (DX_MAP[dir], DY_MAP[dir]);
+        let steps = step_size as i64;
+
+        // There is nothing to find outside of the image, so skip these steps
+        let in_x = steps_inside(x, dx, img.width());
+        let in_y = steps_inside(y, dy, img.height());
+        let first = cmp::max(in_x.start, in_y.start);
+        let last = cmp::min(cmp::min(in_x.end, in_y.end), steps);
+        img.add_work(1);
+        for pass in first..last {
+            let x = (x + pass * dx) as usize;
+            let y = (y + pass * dy) as usize;
+            img.add_work(1);
 
             // Alignment pattern should not be white
-            if x < img.width() && y < img.height() && PixelColor::White != img.get_pixel_at(x, y) {
+            if PixelColor::White != img.get_pixel_at(x, y) {
                 let region = img.get_region((x, y));
                 let count = match region {
                     ColoredRegion::Unclaimed { pixel_count, .. } => pixel_count,
-                    _ => continue,
+                    // The search never gets past something that is already used
+                    _ => return None,
                 };
 
                 // Matches expected size of alignment pattern
                 if count >= size_estimate / 2 && count <= size_estimate * 2 {
-                    return Some(align_seed);
+                    return Some(Point {
+                        x: x as i32,
+                        y: y as i32,
+                    });
                 }
             }
-
-            align_seed.x += DX_MAP[dir];
-            align_seed.y += DY_MAP[dir];
         }
+
+        x += steps * dx;
+        y += steps * dy;
 
         // Cycle directions
         dir = (dir + 1) % 4;
@@ -287,6 +341,19 @@ where
         }
     }
     None
+}
+
+/// Return which steps of a walk along one axis are in `0..size`
+///
+/// The walk begins at `start` and moves by `delta`, either -1, 0 or 1, each step.
+fn steps_inside(start: i64, delta: i64, size: usize) -> Range<i64> {
+    let size = size as i64;
+    match delta {
+        1 => cmp::max(0, -start)..size - start,
+        -1 => cmp::max(0, start - size + 1)..start + 1,
+        _ if start >= 0 && start < size => 0..i64::MAX,
+        _ => 0..0,
+    }
 }
 
 struct LeftMostFinder {
@@ -476,4 +543,20 @@ where
     fitness_cell(img, perspective, x + 3, y + 3) + fitness_ring(img, perspective, x + 3, y + 3, 1)
         - fitness_ring(img, perspective, x + 3, y + 3, 2)
         + fitness_ring(img, perspective, x + 3, y + 3, 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_steps_inside() {
+        assert_eq!(steps_inside(-3, 1, 10), 3..13);
+        assert_eq!(steps_inside(4, 1, 10), 0..6);
+        assert_eq!(steps_inside(12, -1, 10), 3..13);
+        assert_eq!(steps_inside(4, -1, 10), 0..5);
+        assert_eq!(steps_inside(9, 0, 10), 0..i64::MAX);
+        assert_eq!(steps_inside(10, 0, 10), 0..0);
+        assert_eq!(steps_inside(-1, 0, 10), 0..0);
+    }
 }

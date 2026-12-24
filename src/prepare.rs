@@ -1,8 +1,15 @@
-use std::{cmp, num::NonZeroUsize};
+use std::{cmp, collections::HashMap, num::NonZeroUsize};
 
 use crate::identify::match_capstones::CapStoneGroup;
 use crate::identify::Point;
 use lru::LruCache;
+
+/// The number of pixels each step of the search may look at, per pixel of the
+/// image
+///
+/// Images with a few QR codes need less than 10, a page with 361 of them needs 75.
+/// Images full of things that look like capstones reach this limit.
+const MAX_WORK_PER_PIXEL: u64 = 256;
 
 /// An black-and-white image that can be mutated on search for QR codes
 ///
@@ -12,6 +19,10 @@ use lru::LruCache;
 pub struct PreparedImage<S> {
     buffer: S,
     cache: LruCache<u8, ColoredRegion>,
+    /// Number of pixels the current step of the search looked at
+    work: u64,
+    /// Results of the timing scans for the current capstone, by start and end
+    pub(crate) timing_scans: HashMap<(i32, i32, i32, i32), usize>,
 }
 
 impl<S> Clone for PreparedImage<S>
@@ -27,6 +38,8 @@ where
         PreparedImage {
             buffer: self.buffer.clone(),
             cache,
+            work: self.work,
+            timing_scans: self.timing_scans.clone(),
         }
     }
 }
@@ -219,6 +232,8 @@ where
         PreparedImage {
             buffer: buf,
             cache: LruCache::new(NonZeroUsize::new(251).unwrap()),
+            work: 0,
+            timing_scans: HashMap::new(),
         }
     }
 
@@ -226,6 +241,10 @@ where
     /// that are likely QR codes
     ///
     /// Return a vector of Grids
+    ///
+    /// How much work is put into the search is limited by the size of the image. If
+    /// an image is full of things that look like parts of a QR code, only the grids
+    /// found up to that limit are returned.
     pub fn detect_grids<'a>(
         &'a mut self,
     ) -> Vec<crate::Grid<crate::identify::grid::RefGridImage<'a, S>>>
@@ -233,11 +252,14 @@ where
         S: Clone,
     {
         let mut res = Vec::new();
+        self.work = 0;
         let stones = crate::capstones_from_image(self);
+        self.work = 0;
         let groups = self.find_groupings(stones);
+        self.work = 0;
         let locations: Vec<_> = groups
             .into_iter()
-            .filter_map(|v| crate::SkewedGridLocation::from_group(self, v))
+            .filter_map(|v| crate::SkewedGridLocation::from_group(self, v, true))
             .collect();
         for grid_location in locations {
             let bounds = [
@@ -265,19 +287,20 @@ where
     /// By trying to match up the relative perspective of 3
     /// [CapStones](struct.CapStone.html) along with other criteria we can find the
     /// CapStones that corner the same QR code.
-    fn find_groupings(&mut self, capstones: Vec<crate::CapStone>) -> Vec<CapStoneGroup>
-    where
-        S: Clone,
-    {
-        let mut used_capstones = Vec::new();
+    ///
+    /// If the image needs more work than allowed, only the groups found up to that
+    /// point are returned.
+    fn find_groupings(&mut self, capstones: Vec<crate::CapStone>) -> Vec<CapStoneGroup> {
+        let mut used_capstones = vec![false; capstones.len()];
         let mut groups = Vec::new();
         for idx in 0..capstones.len() {
-            if used_capstones.contains(&idx) {
+            if used_capstones[idx] {
                 continue;
             }
-            let pairs = crate::identify::find_and_rank_possible_neighbors(&capstones, idx);
+            self.timing_scans.clear();
+            let pairs = crate::identify::find_and_rank_possible_neighbors(self, &capstones, idx);
             for pair in pairs {
-                if used_capstones.contains(&pair.0) || used_capstones.contains(&pair.1) {
+                if used_capstones[pair.0] || used_capstones[pair.1] {
                     continue;
                 }
                 let group_under_test = CapStoneGroup(
@@ -286,19 +309,21 @@ where
                     capstones[pair.1].clone(),
                 );
                 // Confirm that this group has the other requirements of a QR code.
-                // A copy of the input image is used to not contaminate the
-                // original on an incorrect set of CapStones
-                let mut image_copy = self.clone();
-                if crate::SkewedGridLocation::from_group(&mut image_copy, group_under_test.clone())
+                // Don't claim the alignment pattern, to not contaminate the image on an
+                // incorrect set of CapStones
+                if crate::SkewedGridLocation::from_group(self, group_under_test.clone(), false)
                     .is_none()
                 {
                     continue;
                 }
                 // This is a viable set, save this grouping
                 groups.push(group_under_test);
-                used_capstones.push(pair.0);
-                used_capstones.push(idx);
-                used_capstones.push(pair.1);
+                used_capstones[pair.0] = true;
+                used_capstones[idx] = true;
+                used_capstones[pair.1] = true;
+            }
+            if self.is_exhausted() {
+                break;
             }
         }
         groups
@@ -314,6 +339,8 @@ where
         PreparedImage {
             buffer: buf,
             cache: LruCache::new(NonZeroUsize::new(251).unwrap()),
+            work: 0,
+            timing_scans: HashMap::new(),
         }
     }
 
@@ -325,6 +352,20 @@ where
     /// Return the height of the image
     pub fn height(&self) -> usize {
         self.buffer.height()
+    }
+
+    /// Record that the search did work worth looking at the given number of pixels
+    pub(crate) fn add_work(&mut self, pixels: u64) {
+        self.work = self.work.saturating_add(pixels);
+    }
+
+    /// Check if the current step of the search did more work than allowed
+    ///
+    /// Counting work instead of time means the same image always gives the same
+    /// grids.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        let pixels = self.width() as u64 * self.height() as u64;
+        self.work > pixels.saturating_mul(MAX_WORK_PER_PIXEL)
     }
 
     pub(crate) fn get_region(&mut self, (x, y): (usize, usize)) -> ColoredRegion {
@@ -460,6 +501,8 @@ where
             for idx in left..=right {
                 self.buffer.set_pixel(idx, y, to);
             }
+            // Starting a new row takes about as long as looking at a few more pixels
+            self.add_work((right - left + 8) as u64);
 
             fill.update(Row { left, right, y });
 
@@ -568,6 +611,8 @@ mod tests {
         PreparedImage {
             buffer,
             cache: LruCache::new(NonZeroUsize::new(251).unwrap()),
+            work: 0,
+            timing_scans: HashMap::new(),
         }
     }
 
