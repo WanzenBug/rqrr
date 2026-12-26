@@ -118,7 +118,7 @@ impl CorrectedDataStream {
 ///
 /// This tries to read the bit patterns from a [Grid](trait.Grid.html), correct
 /// errors and/or missing bits and write the result to the output. If successful
-/// also returns [MetaData](struct.MetaData.html) of the read grid.
+/// also returns [MetaData] of the read grid.
 pub fn decode<W>(code: &dyn BitGrid, mut writer: W) -> DeQRResult<MetaData>
 where
     W: Write,

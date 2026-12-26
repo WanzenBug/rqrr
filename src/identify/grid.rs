@@ -391,9 +391,9 @@ where
     while ap_count < 7 && info.apat[ap_count] != 0 {
         ap_count += 1
     }
-    for i in 1..(ap_count.saturating_sub(1)) {
-        score += fitness_apat(img, perspective, 6, info.apat[i] as i32);
-        score += fitness_apat(img, perspective, info.apat[i] as i32, 6);
+    for &apat in info.apat.iter().take(ap_count.saturating_sub(1)).skip(1) {
+        score += fitness_apat(img, perspective, 6, apat as i32);
+        score += fitness_apat(img, perspective, apat as i32, 6);
     }
     for i in 1..ap_count {
         for j in 1..ap_count {
