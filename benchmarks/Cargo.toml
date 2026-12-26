@@ -1,0 +1,15 @@
+[package]
+name = "rqrr-benchmarks"
+edition = "2021"
+version = "0.0.0"
+publish = false
+description = "Callgrind benchmarks for rqrr, run by scripts/bench-compare.sh"
+
+[[bench]]
+name = "decode"
+harness = false
+
+[dev-dependencies]
+gungraun = "0.20"
+image = { version = ">= 0.24, <= 0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+rqrr = { path = "..", features = ["img"] }

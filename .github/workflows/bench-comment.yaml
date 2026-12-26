@@ -1,0 +1,53 @@
+# Posts the report from the Benchmarks workflow on the pull request.
+# Runs separately so fork pull requests get a comment too: this workflow has
+# write access but never checks out or runs code from the pull request.
+name: Benchmark comment
+
+on:
+  workflow_run:
+    workflows: [Benchmarks]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  comment:
+    name: Comment on pull request
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Download report
+        run: gh run download "$RUN_ID" --repo "$REPO" --name bench-report --dir report
+      - name: Find pull request
+        id: pr
+        run: |
+          number=$(gh pr list --repo "$REPO" --state open --limit 100 \
+            --json number,headRefOid \
+            --jq ".[] | select(.headRefOid == \"$HEAD_SHA\") | .number" | head -n1)
+          if [ -z "$number" ]; then
+            echo "No open pull request has head $HEAD_SHA" >&2
+            exit 1
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+      - name: Post or update comment
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+        run: |
+          marker='<!-- rqrr-bench-report -->'
+          # The report is built from pull request code, so keep only its size in check.
+          head -c 60000 report/bench-report.md > body.md
+          grep -qF "$marker" body.md || { echo "Report lacks the marker" >&2; exit 1; }
+          existing=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$existing" -F body=@body.md >/dev/null
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file body.md
+          fi
