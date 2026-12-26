@@ -49,16 +49,9 @@ impl Perspective {
         let x = (self.0[0] * u + self.0[1] * v + self.0[2]) / den;
         let y = (self.0[3] * u + self.0[4] * v + self.0[5]) / den;
 
-        let x = x.round();
-        let y = y.round();
-
-        assert!(x <= i32::MAX as f64);
-        assert!(x >= i32::MIN as f64);
-        assert!(y <= i32::MAX as f64);
-        assert!(y >= i32::MIN as f64);
         Point {
-            x: x as i32,
-            y: y as i32,
+            x: round_to_i32(x),
+            y: round_to_i32(y),
         }
     }
 
@@ -318,4 +311,12 @@ mod tests {
             Some(Point { x: 0, y: 2 })
         );
     }
+}
+
+/// Rounds half away from zero, like `f64::round`, which `core` does not provide.
+fn round_to_i32(v: f64) -> i32 {
+    assert!(v > i32::MIN as f64 - 0.5 && v < i32::MAX as f64 + 0.5);
+    let truncated = v as i32;
+    let frac = v - truncated as f64;
+    truncated + (frac >= 0.5) as i32 - (frac <= -0.5) as i32
 }
