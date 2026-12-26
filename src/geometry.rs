@@ -49,16 +49,9 @@ impl Perspective {
         let x = (self.0[0] * u + self.0[1] * v + self.0[2]) / den;
         let y = (self.0[3] * u + self.0[4] * v + self.0[5]) / den;
 
-        let x = x.round();
-        let y = y.round();
-
-        assert!(x <= i32::MAX as f64);
-        assert!(x >= i32::MIN as f64);
-        assert!(y <= i32::MAX as f64);
-        assert!(y >= i32::MIN as f64);
         Point {
-            x: x as i32,
-            y: y as i32,
+            x: round_to_i32(x),
+            y: round_to_i32(y),
         }
     }
 
@@ -81,6 +74,20 @@ impl Perspective {
 
         (u, v)
     }
+}
+
+/// Round half away from zero, with the same result as `x.round() as i32`
+///
+/// `f64::round` is a library call on many targets, and `map` runs for every module of a
+/// grid. A cast to an integer and back is a few instructions, and only needs `core`.
+///
+/// Panics if the rounded value doesn't fit in an `i32`, or if `x` is NaN.
+#[inline]
+fn round_to_i32(x: f64) -> i32 {
+    assert!(x > i32::MIN as f64 - 0.5 && x < i32::MAX as f64 + 0.5);
+    let t = x as i32;
+    let frac = x - t as f64;
+    t + (frac >= 0.5) as i32 - (frac <= -0.5) as i32
 }
 
 pub fn line_intersect(p0: &Point, p1: &Point, q0: &Point, q1: &Point) -> Option<Point> {
@@ -187,7 +194,81 @@ impl Iterator for BresenhamScan {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+
+    fn assert_same_as_round(x: f64) {
+        assert_eq!(
+            round_to_i32(x),
+            x.round() as i32,
+            "{x:e} ({:#x})",
+            x.to_bits()
+        );
+    }
+
+    /// The closest values below and above a value other than 0
+    fn neighbors(x: f64) -> [f64; 2] {
+        [x.to_bits() - 1, x.to_bits() + 1].map(f64::from_bits)
+    }
+
+    #[test]
+    fn test_round_to_i32_edge_values() {
+        for x in [0.0, 0.3, 0.5, 0.7, 1.0, 1.5, 2.5, 1e-300, f64::MIN_POSITIVE] {
+            assert_same_as_round(x);
+            assert_same_as_round(-x);
+        }
+        for x in [0.5, 1.5, 2.5, i32::MAX as f64 - 0.5, i32::MAX as f64] {
+            for x in neighbors(x) {
+                assert_same_as_round(x);
+                assert_same_as_round(-x);
+            }
+        }
+        // The last values that still round to the largest and smallest integer
+        assert_eq!(round_to_i32(neighbors(i32::MAX as f64 + 0.5)[0]), i32::MAX);
+        assert_eq!(round_to_i32(neighbors(i32::MIN as f64 - 0.5)[0]), i32::MIN);
+    }
+
+    #[test]
+    fn test_round_to_i32_random_values() {
+        // splitmix64 with a fixed seed, so a failure reproduces
+        let mut state: u64 = 0x5eed_2026_1205_0001;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for _ in 0..200_000 {
+            let bits = next();
+            // Halves and their neighbors, over the whole range
+            let half = (bits >> 33) as f64 + 0.5;
+            let [below, above] = neighbors(half);
+            for x in [half, below, above] {
+                if x < i32::MAX as f64 + 0.5 {
+                    assert_same_as_round(x);
+                    assert_same_as_round(-x);
+                }
+            }
+            // Values in the range of image coordinates
+            assert_same_as_round(((bits >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 20_000.0);
+        }
+    }
+
+    #[test]
+    fn test_round_to_i32_out_of_range() {
+        let values = [
+            i32::MAX as f64 + 0.5,
+            i32::MIN as f64 - 0.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for x in values {
+            assert!(std::panic::catch_unwind(|| round_to_i32(x)).is_err(), "{x}");
+        }
+    }
 
     #[test]
     fn test_bresenham_straight() {
