@@ -205,7 +205,7 @@ where
     /* Choose the nearest allowable grid size */
     assert!(scan >= 1);
     let size = scan + 13;
-    let ver = (size as f64 - 15.0).floor() as usize / 4;
+    let ver = size.saturating_sub(15) / 4;
     ver * 4 + 17
 }
 

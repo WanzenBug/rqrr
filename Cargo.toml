@@ -35,6 +35,6 @@ default = ["img", "std"]
 image = { version = ">= 0.24, <= 0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 
 [dependencies]
-g2p = "1.0"
+g2p = "1.2.3"
 lru = "0.18"
 image = { version = ">= 0.24, <= 0.25", optional = true, default-features = false }

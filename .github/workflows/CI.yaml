@@ -38,6 +38,20 @@ jobs:
       - name: Run tests
         run: cargo test --target ${{ matrix.target }}
 
+  no-std:
+    name: Build without std
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: thumbv7em-none-eabihf
+      - name: Build for a target without std
+        run: cargo build --no-default-features --target thumbv7em-none-eabihf
+
   rustfmt:
     name: Rustfmt
     runs-on: ubuntu-22.04
