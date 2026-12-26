@@ -53,8 +53,11 @@ use core::fmt;
 
 /// Sink for decoded QR code content, see [`Grid::decode_to`].
 ///
-/// With the `std` feature, every [`std::io::Write`] implements it.
+/// With the `std` feature, every
+/// [`std::io::Write`](https://doc.rust-lang.org/std/io/trait.Write.html) implements it.
 pub trait Write {
+    // The only caller maps any failure to `DeQRError::IoError`, so no detail is needed.
+    #[allow(clippy::result_unit_err)]
     fn write_all(&mut self, buf: &[u8]) -> Result<(), ()>;
 }
 #[cfg(feature = "std")]
