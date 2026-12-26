@@ -23,19 +23,15 @@ include = [
 ]
 rust-version = "1.85.1"
 
+[workspace]
+members = ["benchmarks"]
+
 [features]
 std = []
 img = ["image"]
 default = ["img", "std"]
 
-[[bench]]
-name = "bench_cap_find"
-path = "benches/bench_cap_find.rs"
-required-features = ["img"]
-harness = false
-
 [dev-dependencies]
-#criterion = "0.5"
 image = { version = ">= 0.24, <= 0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 
 [dependencies]
