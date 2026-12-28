@@ -114,15 +114,24 @@ impl SkewedGridLocation {
             return None;
         }
 
-        let mut c = setup_perspective(&group, align, grid_size)?;
+        let c = setup_perspective(&group, align, grid_size)?;
+        let mut location = SkewedGridLocation { grid_size, c };
+        // A grid without image points for its corners is dropped later, when no other group
+        // can use its capstones any more. Reject it here instead.
+        location.bounds()?;
+
         if claim {
             // This looks at around 7000 points per row of the grid. Count less than that,
             // so there is enough for a page of the smallest possible QR codes.
             img.add_work(3_000 * grid_size as u64);
-            c = jiggle_perspective(img, c, grid_size);
+            let c = jiggle_perspective(img, location.c.clone(), grid_size);
+            let fitted = SkewedGridLocation { grid_size, c };
+            if fitted.bounds().is_some() {
+                location = fitted;
+            }
         }
 
-        Some(SkewedGridLocation { grid_size, c })
+        Some(location)
     }
 
     /// Convert into a grid referencing the underlying image as source
@@ -717,6 +726,23 @@ mod tests {
     }
 
     #[test]
+    fn test_from_group_rejects_grid_without_image_corners() {
+        // The timing scans read 21 modules in this pattern, but the vanishing line of the
+        // transform runs through a corner of the grid. The group is rejected in both modes, so
+        // its capstones stay free for another group.
+        let group = CapStoneGroup(
+            capstone([(0, 63), (1, 9), (63, 0), (2, 63)], (2, 61)),
+            capstone([(9, 2), (9, 63), (0, 20), (0, 5)], (2, 16)),
+            capstone([(63, 1), (9, 63), (1, 20), (63, 0)], (62, 1)),
+        );
+        let mut img = PreparedImage::prepare_from_bitmap(64, 64, |x, y| (x + y) % 2 == 0);
+
+        for claim in [false, true] {
+            assert!(SkewedGridLocation::from_group(&mut img, group.clone(), claim).is_none());
+        }
+    }
+
+    #[test]
     fn test_find_alignment_pattern_rejects_estimate_without_image_point() {
         // The estimate lies on the vanishing line of the capstone transform, so unmapping it
         // gives NaN and an infinite coordinate.
@@ -927,7 +953,7 @@ mod tests {
             assert_eq!((size - 17) % 4, 0);
             assert!(version_from_grid_size(size) < VERSION_DATA_BASE.len());
 
-            let _ = location.bounds();
+            assert!(location.bounds().is_some());
             let grid = location.into_grid_image(&img);
             for y in 0..size {
                 for x in 0..size {
