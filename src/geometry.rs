@@ -400,11 +400,3 @@ mod tests {
         );
     }
 }
-
-/// Rounds half away from zero, like `f64::round`, which `core` does not provide.
-fn round_to_i32(v: f64) -> i32 {
-    assert!(v > i32::MIN as f64 - 0.5 && v < i32::MAX as f64 + 0.5);
-    let truncated = v as i32;
-    let frac = v - truncated as f64;
-    truncated + (frac >= 0.5) as i32 - (frac <= -0.5) as i32
-}
