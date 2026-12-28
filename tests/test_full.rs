@@ -143,3 +143,40 @@ fn test_full_asymmetric_capstones() {
     assert_eq!(meta.version, rqrr::Version(2));
     assert_eq!(content, "VlACKS54ZWneBua5wgAAAIQA");
 }
+
+/// One pixel per module leaves no room for error: a transform that is off by
+/// half a pixel reads the neighboring modules.
+#[test]
+fn test_one_pixel_per_module() {
+    use rqrr::BitGrid;
+
+    let png = image::open("tests/data/full/multiple.png")
+        .unwrap()
+        .to_luma8();
+    let mut source = rqrr::PreparedImage::prepare(png);
+
+    for grid in source.detect_grids() {
+        let size = grid.grid.size();
+        let (_meta, expected) = grid.decode().unwrap();
+
+        for offset in (0..180).step_by(15) {
+            let image_size = size + 2 * offset;
+            let modules = offset..offset + size;
+            let mut img =
+                rqrr::PreparedImage::prepare_from_bitmap(image_size, image_size, |x, y| {
+                    modules.contains(&x)
+                        && modules.contains(&y)
+                        && grid.grid.bit(y - offset, x - offset)
+                });
+
+            let grids = img.detect_grids();
+            assert_eq!(grids.len(), 1, "size {size}, offset {offset}");
+            let content = grids[0].decode().map(|(_meta, content)| content);
+            assert_eq!(
+                content.as_ref(),
+                Ok(&expected),
+                "size {size}, offset {offset}"
+            );
+        }
+    }
+}
