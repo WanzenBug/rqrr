@@ -178,7 +178,17 @@ where
         (grid_size - 7) as f64,
     )?;
 
+    let initial = initial.translate(half_pixel_outwards(&caps.1));
+
     Some(jiggle_perspective(img, initial, grid_size))
+}
+
+/// Offset from the centre of the pixel at corner 0 to the outer edge of that pixel.
+fn half_pixel_outwards(cap: &CapStone) -> (f64, f64) {
+    let dx = f64::from(cap.corners[0].x - cap.center.x);
+    let dy = f64::from(cap.corners[0].y - cap.center.y);
+    let longest = dx.abs().max(dy.abs()).max(1.0);
+    (0.5 * dx / longest, 0.5 * dy / longest)
 }
 
 fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) -> Option<()> {

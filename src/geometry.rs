@@ -46,6 +46,9 @@ impl Perspective {
 
     /// Map the grid coordinates `(u, v)` to a point in the image.
     ///
+    /// Integer image coordinates are pixel centres, while integer grid coordinates are module
+    /// edges, so `(0.5, 0.5)` is the centre of the first module.
+    ///
     /// Returns `None` if the result is not finite or does not fit in a `Point`. That happens on
     /// or next to the vanishing line of the transform, where the denominator is zero or close
     /// to it. A transform fitted to badly placed corners can have that line cross the grid.
@@ -58,6 +61,18 @@ impl Perspective {
             x: round_to_i32(x)?,
             y: round_to_i32(y)?,
         })
+    }
+
+    /// Move every mapped point by `(tx, ty)` in the image.
+    pub fn translate(&self, (tx, ty): (f64, f64)) -> Self {
+        let mut c = self.0;
+        c[0] += tx * c[6];
+        c[1] += tx * c[7];
+        c[2] += tx;
+        c[3] += ty * c[6];
+        c[4] += ty * c[7];
+        c[5] += ty;
+        Perspective(c)
     }
 
     pub fn unmap(&self, p: &Point) -> (f64, f64) {
